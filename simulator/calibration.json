@@ -1,0 +1,27 @@
+{
+  "source_videos": [
+    "2026110811243200 (1).mp4",
+    "2026110811251900 (1).mp4",
+    "2026110811270800 (1).mp4"
+  ],
+  "native_width": 1920,
+  "native_height": 1080,
+  "render_width": 960,
+  "render_height": 540,
+  "fps": 25.0,
+  "horizon_ratio": 0.62,
+  "road_bgr": [
+    146,
+    128,
+    190
+  ],
+  "line_bgr": [
+    22,
+    5,
+    35
+  ],
+  "mat_grain_std": 3.0,
+  "camera_height_mm": 24.0,
+  "camera_pitch_deg": 0.0,
+  "camera_hfov_deg": 104.0
+}
