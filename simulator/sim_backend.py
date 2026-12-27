@@ -10,6 +10,7 @@ or human keyboard driver) interacts with it purely through:
 
 from __future__ import annotations
 
+from collections import deque
 from typing import Optional
 
 import numpy as np
@@ -29,6 +30,7 @@ class SimulatorBackend(CarBackend):
         calibration: Optional[SimCalibration] = None,
         render_width: Optional[int] = None,
         fps_override: Optional[float] = None,
+        latency_frames: int = 6,
     ) -> None:
         self.cal = calibration or load_calibration()
         if render_width is not None:
@@ -42,6 +44,8 @@ class SimulatorBackend(CarBackend):
         self.renderer = FPVRenderer(self.track, self.cal)
 
         self._dt = 1.0 / self.cal.fps
+        self.latency_frames = max(0, int(latency_frames))
+        self._cmd_queue: deque[ControlCommand] = deque()
         self._cmd = ControlCommand(wheel=50.0, speed=0.0)
         self._state = self._make_start_state()
         self._frame_index = 0
@@ -82,6 +86,9 @@ class SimulatorBackend(CarBackend):
 
     def reset(self) -> tuple[np.ndarray, Telemetry]:
         self._cmd = ControlCommand(wheel=50.0, speed=0.0)
+        self._cmd_queue.clear()
+        for _ in range(self.latency_frames):
+            self._cmd_queue.append(ControlCommand(wheel=50.0, speed=0.0))
         self._state = self._make_start_state()
         self._frame_index = 0
         self._sim_time = 0.0
@@ -98,7 +105,12 @@ class SimulatorBackend(CarBackend):
         return frame, self._build_telemetry()
 
     def send_command(self, cmd: ControlCommand) -> None:
-        self._cmd = cmd.clamped()
+        clamped = cmd.clamped()
+        if self.latency_frames <= 0:
+            self._cmd = clamped
+        else:
+            self._cmd_queue.append(clamped)
+            self._cmd = self._cmd_queue.popleft()
 
     def get_frame(self) -> tuple[Optional[np.ndarray], Telemetry]:
         """Advance physics by one frame (dt = 1/fps) and render the next FPV frame."""

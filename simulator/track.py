@@ -76,25 +76,37 @@ class RaceTrack:
         self.width_mm = 1000.0        # 1.00 m pink mat
         self.height_mm = 700.0        # 0.70 m pink mat
         self.px_per_mm = 2.0          # 2000 x 1400 px sharp texture
-        self.road_half_width_mm = 70.0  # 14.0 cm road width (matched to 121517 perspective!)
+        self.road_half_width_mm = 65.0  # 13.0 cm road width (clean separation on inverted-U lobes)
         self.car_half_width_mm = 13.0   # ~2.6 cm wide mini RC car
 
-        # Smooth closed track inside 1000 mm x 700 mm (1.0 m x 0.70 m)
-        # Only normal, wide 90-degree corners (no sharp hairpins or tight chicanes)
+        # Exact inverted-U / double-lobe track shape matching the user's real pink mat
+        # (clockwise from the top-left arrow: top straight -> right lobe 180° U-turn ->
+        #  inner-right left 90° -> middle bridge -> inner-left left 90° -> left lobe 180° U-turn)
         control = np.array(
             [
-                [145.0, 500.0],   # Bottom of left main straight
-                [145.0, 350.0],   # Start/finish straight
-                [145.0, 200.0],   # Approaching top-left 90° corner
-                [265.0, 115.0],   # Top straight entry
-                [500.0, 115.0],   # Top straight center
-                [735.0, 115.0],   # Approaching top-right 90° corner
-                [855.0, 200.0],   # Right straight entry
-                [855.0, 350.0],   # Right straight center
-                [855.0, 500.0],   # Approaching bottom-right 90° corner
-                [735.0, 585.0],   # Bottom straight entry
-                [500.0, 585.0],   # Bottom straight center
-                [265.0, 585.0],   # Approaching bottom-left 90° corner
+                [195.0, 120.0],   # Top straight start (near user's arrow)
+                [350.0, 120.0],   # Top straight left-center
+                [560.0, 120.0],   # Top straight right-center
+                [775.0, 120.0],   # Approaching top-right corner
+                [865.0, 165.0],   # Top-right bend
+                [880.0, 290.0],   # Outer-right leg (down)
+                [880.0, 470.0],   # Approaching bottom-right U-turn
+                [850.0, 575.0],   # Bottom-right U-turn entry
+                [780.0, 595.0],   # Bottom-right U-turn apex
+                [710.0, 575.0],   # Bottom-right U-turn exit
+                [680.0, 475.0],   # Inner-right leg (up)
+                [675.0, 375.0],   # Approaching inner-right LEFT 90°
+                [625.0, 330.0],   # Middle bridge entry
+                [500.0, 330.0],   # Middle bridge center
+                [375.0, 330.0],   # Approaching inner-left LEFT 90°
+                [325.0, 375.0],   # Inner-left leg entry
+                [320.0, 475.0],   # Inner-left leg (down)
+                [290.0, 575.0],   # Bottom-left U-turn entry
+                [220.0, 595.0],   # Bottom-left U-turn apex
+                [150.0, 575.0],   # Bottom-left U-turn exit
+                [120.0, 470.0],   # Outer-left leg (up)
+                [120.0, 270.0],   # Outer-left leg upper
+                [135.0, 155.0],   # Top-left corner back onto top straight
             ],
             dtype=np.float64,
         )
@@ -116,8 +128,8 @@ class RaceTrack:
         d_heading = np.unwrap(self.headings)
         self.curvature = np.abs(np.gradient(d_heading, 3.0))
 
-        # Roll arrays so index 0 IS the start/finish line on the left main straight
-        start_idx = int(np.argmin(np.hypot(self.centerline[:, 0] - 140.0, self.centerline[:, 1] - 390.0)))
+        # Roll arrays so index 0 IS the start/finish line at the user's top-left arrow (x~260, y~120)
+        start_idx = int(np.argmin(np.hypot(self.centerline[:, 0] - 260.0, self.centerline[:, 1] - 120.0)))
         self.centerline = np.roll(self.centerline, -start_idx, axis=0)
         self.tangents = np.roll(self.tangents, -start_idx, axis=0)
         self.normals = np.roll(self.normals, -start_idx, axis=0)

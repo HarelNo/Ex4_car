@@ -331,7 +331,18 @@ class WiFiCameraBackend(CarBackend):
         cmd = cmd.clamped()
         self._last_cmd = cmd
 
-        effective_wheel = float(np.clip(cmd.wheel + self.steering_trim_pct, 0.0, 100.0))
+        # Servo deadband compensation: when a turn is requested (|wheel-50| >= 4%),
+        # kick past the WLtoys 6401 mechanical linkage slack so the car always responds!
+        raw_delta = (cmd.wheel - 50.0) / 50.0
+        if abs(raw_delta) >= 0.08:
+            sign = 1.0 if raw_delta > 0.0 else -1.0
+            # Map [0.08..1.0] -> [0.24..1.0] smoothly
+            boosted = sign * (0.24 + 0.76 * ((abs(raw_delta) - 0.08) / 0.92))
+            wheel_after_db = 50.0 + 50.0 * boosted
+        else:
+            wheel_after_db = cmd.wheel
+
+        effective_wheel = float(np.clip(wheel_after_db + self.steering_trim_pct, 0.0, 100.0))
         steer_norm = (effective_wheel - 50.0) / 50.0
         if self.invert_steering:
             steer_norm = -steer_norm

@@ -6,8 +6,8 @@ from your PC with the EXACT same feel as the simulator, plus instant switching
 between MANUAL and AUTO (road-following) mode!
 
 Controls:
-  W (tap)        : Increase speed by +10% (0% -> 100%)
-  S (tap)        : Decrease speed by -10% (100% -> 0%)
+  W (tap)        : Increase speed by +5% (0% -> 100%)
+  S (tap)        : Decrease speed by -5% (100% -> 0%)
   Hold A / D     : Fixed full-lock LEFT / RIGHT turn while held (snaps straight on release)
   Space          : Emergency STOP (sets speed to 0% & exits AUTO mode)
   M              : Toggle MANUAL (WASD) <-> AUTO (road detector drives the real car!)
@@ -44,7 +44,7 @@ from controller.wifi_backend import (
     THROTTLE_STOP_BYTE,
     WiFiCameraBackend,
 )
-from road_viewer import _draw_road_detection, _viewer_auto_command
+from road_viewer import _draw_road_detection, _viewer_auto_command, reset_turn_memory
 from shared.interfaces import ControlCommand
 from shared.logger import RunLogger
 
@@ -89,7 +89,7 @@ def main() -> None:
         steering_trim_pct=args.trim,
     )
     print(f"Connected via {backend.active_transport}! Ready to drive.")
-    print("Tap W/S for +/-10% speed (0%-100%), Hold A/D to steer, Space for STOP, M for AUTO/MANUAL, Q to quit.")
+    print("Tap W/S for +/-5% speed (0%-100%), Hold A/D to steer, Space for STOP, M for AUTO/MANUAL, Q to quit.")
 
     detector = LaneDetector()
     deeppicar = DeepPiCarFollower()
@@ -253,22 +253,24 @@ def main() -> None:
                     target_speed = 0.0
                     backend.send_command(ControlCommand(wheel=50.0, speed=0.0))
                 if key_just_pressed(ord("W")) or key_just_pressed(0x26):
-                    target_speed = min(100.0, target_speed + 10.0)
+                    target_speed = min(100.0, target_speed + 5.0)
                     print(f"Speed -> {target_speed:.0f}%")
                 if key_just_pressed(ord("S")) or key_just_pressed(0x28):
-                    target_speed = max(0.0, target_speed - 10.0)
+                    target_speed = max(0.0, target_speed - 5.0)
                     print(f"Speed -> {target_speed:.0f}%")
                 if key_just_pressed(ord("M")):
                     auto_drive = not auto_drive
                     detector.reset()
                     deeppicar.reset()
                     bc_pilot.reset()
+                    reset_turn_memory()
                     print(f"Mode -> {'AUTO (road detector driving)' if auto_drive else 'MANUAL (WASD)'}")
                 if key_just_pressed(ord("G")):
                     algo = algo_cycle[(algo_cycle.index(algo) + 1) % len(algo_cycle)]
                     detector.reset()
                     deeppicar.reset()
                     bc_pilot.reset()
+                    reset_turn_memory()
                     print(f"Algorithm -> {algo.upper()}")
                 if key_just_pressed(ord("I")):
                     backend.invert_steering = not backend.invert_steering
@@ -308,9 +310,9 @@ def main() -> None:
                     target_speed = 0.0
                     backend.send_command(ControlCommand(wheel=50.0, speed=0.0))
                 elif key in (ord("w"), ord("W")):
-                    target_speed = min(100.0, target_speed + 10.0)
+                    target_speed = min(100.0, target_speed + 5.0)
                 elif key in (ord("s"), ord("S")):
-                    target_speed = max(0.0, target_speed - 10.0)
+                    target_speed = max(0.0, target_speed - 5.0)
                 elif key == ord("m"):
                     auto_drive = not auto_drive
                     detector.reset()

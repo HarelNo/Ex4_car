@@ -3,4 +3,8 @@ __pycache__/
 *.pyc
 logs/
 *.mp4
+*.avi
+*.mov
+*.mkv
+!final_showcase.mp4
 !recordings/.gitkeep

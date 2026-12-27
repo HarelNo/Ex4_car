@@ -32,7 +32,7 @@ from collections import deque
 import os
 import sys
 import time
-from typing import Optional
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -55,40 +55,107 @@ def _is_key_down_win(vk_code: int) -> bool:
     return bool(ctypes.windll.user32.GetAsyncKeyState(vk_code) & 0x8000)
 
 
-# Remembers the last non-zero turn direction so losing the road mid-turn
-# holds the turn cleanly without using any stale road cache.
+# Remembers the last non-zero turn direction + sharp-turn commitment latch
+# so during a sharp 90° turn the car stays insistent on the turn until it
+# genuinely re-acquires the road ahead (instead of backing off on noisy frames).
 _LAST_TURN_MEM: tuple[str, int, tuple[int, int, int], float] = ("HARD RIGHT", 2, (0, 140, 255), 100.0)
+_TURN_LOCK_DIR: int = 0            # -1 = locked LEFT, +1 = locked RIGHT, 0 = normal tracking
+_TURN_LOCK_FRAMES: int = 0
+_TURN_REACQUIRE_STREAK: int = 0
+_LAST_LANE_ID: int = -1
+_LAST_REC_CACHE: Optional[tuple[str, int, tuple[int, int, int], float]] = None
 
 
 def reset_turn_memory() -> None:
-    global _LAST_TURN_MEM
+    global _LAST_TURN_MEM, _TURN_LOCK_DIR, _TURN_LOCK_FRAMES, _TURN_REACQUIRE_STREAK
+    global _LAST_LANE_ID, _LAST_REC_CACHE
     _LAST_TURN_MEM = ("HARD RIGHT", 2, (0, 140, 255), 100.0)
+    _TURN_LOCK_DIR = 0
+    _TURN_LOCK_FRAMES = 0
+    _TURN_REACQUIRE_STREAK = 0
+    _LAST_LANE_ID = -1
+    _LAST_REC_CACHE = None
 
 
 def _recommend_turn(lane: LaneDetectionResult) -> tuple[str, int, tuple[int, int, int], float]:
     """
-    Clean, continuous proportional Pure-Pursuit steering (matching our best 1m58s run):
-    - Zero road-cache lag (always 100% live frame when road is visible).
-    - Smooth continuous wheel_pct (no bang-bang cliffs that cause zigzagging!).
-    - Holds last non-zero turn only when road is lost (Confidence < 0.18).
+    Pure-Pursuit steering with insistent Sharp-Turn Commitment (`LOCK LEFT` / `LOCK RIGHT`):
+    - On straights/gentle bends: critically-damped heading + middle-line centering.
+    - On sharp corners (`|far_error| >= 0.34`): latches into full-lock turn and stays
+      insistent until a clean, aligned road is genuinely re-acquired for 2 frames.
+    - When road vision drops (`confidence < 0.18`): holds full lock in the last turn direction.
     """
-    global _LAST_TURN_MEM
+    global _LAST_TURN_MEM, _TURN_LOCK_DIR, _TURN_LOCK_FRAMES, _TURN_REACQUIRE_STREAK
+    global _LAST_LANE_ID, _LAST_REC_CACHE
 
+    # Avoid double-advancing turn-lock counters if called twice on the exact same frame object
+    lane_id = id(lane)
+    if lane_id == _LAST_LANE_ID and _LAST_REC_CACHE is not None:
+        return _LAST_REC_CACHE
+
+    def _finish(res: tuple[str, int, tuple[int, int, int], float]) -> tuple[str, int, tuple[int, int, int], float]:
+        global _LAST_LANE_ID, _LAST_REC_CACHE
+        _LAST_LANE_ID = lane_id
+        _LAST_REC_CACHE = res
+        return res
+
+    # 1. If currently committed to a sharp turn, stay insistent until the road ahead is back!
+    if _TURN_LOCK_DIR != 0:
+        _TURN_LOCK_FRAMES += 1
+        road_reacquired = (
+            lane.confidence >= 0.25
+            and len(lane.center_points) >= 2
+            and abs(lane.far_error) <= 0.30
+            and abs(lane.near_error) <= 0.35
+        )
+        opposite_bend = (
+            lane.confidence >= 0.35
+            and len(lane.center_points) >= 2
+            and abs(lane.far_error) >= 0.25
+            and (1 if lane.far_error > 0 else -1) == -_TURN_LOCK_DIR
+        )
+        if road_reacquired or opposite_bend:
+            _TURN_REACQUIRE_STREAK += 1
+        else:
+            _TURN_REACQUIRE_STREAK = 0
+
+        # Release immediately once road is clearly back (1-2 frames) so the car always listens!
+        if (_TURN_REACQUIRE_STREAK >= 1 and _TURN_LOCK_FRAMES >= 3) or _TURN_LOCK_FRAMES >= 28:
+            _TURN_LOCK_DIR = 0
+            _TURN_LOCK_FRAMES = 0
+            _TURN_REACQUIRE_STREAK = 0
+        else:
+            lock_wheel = 0.0 if _TURN_LOCK_DIR < 0 else 100.0
+            lock_lbl = "LOCK LEFT" if _TURN_LOCK_DIR < 0 else "LOCK RIGHT"
+            lock_res = (lock_lbl, -2 if _TURN_LOCK_DIR < 0 else 2, (0, 100, 255), lock_wheel)
+            _LAST_TURN_MEM = lock_res
+            return _finish(lock_res)
+
+    # 2. Road lost -> HOLD full mechanical lock in the last turn direction
     if lane.confidence < 0.18 or len(lane.center_points) < 2:
         prev_label, prev_dir, _, _ = _LAST_TURN_MEM
-        # Always hold FULL mechanical lock (0% or 100%) when vision drops mid-turn!
         hold_wheel = 0.0 if prev_dir < 0 else 100.0
-        return f"HOLD {prev_label}", prev_dir, (0, 140, 255), hold_wheel
+        return _finish((f"HOLD {prev_label}", prev_dir, (0, 140, 255), hold_wheel))
 
-    # Critically-damped middle-line centering + heading alignment:
-    # - `0.45 * near_error` gently pulls the car to the middle line (never parks on the right edge!)
-    # - `0.65 * road_dir` aligns heading with the road so it merges smoothly without zigzagging
-    # - In genuine corners (|far_error| >= 0.26), full Pure-Pursuit steers decisively into the turn
+    # 3. Sharp corner ahead -> latch into insistent TURN-LOCK only on genuine sharp bends (>= 0.40)
+    if abs(lane.far_error) >= 0.40:
+        _TURN_LOCK_DIR = -1 if lane.far_error < 0 else 1
+        _TURN_LOCK_FRAMES = 1
+        _TURN_REACQUIRE_STREAK = 0
+        lock_wheel = 0.0 if _TURN_LOCK_DIR < 0 else 100.0
+        lock_lbl = "LOCK LEFT" if _TURN_LOCK_DIR < 0 else "LOCK RIGHT"
+        lock_res = (lock_lbl, -2 if _TURN_LOCK_DIR < 0 else 2, (0, 100, 255), lock_wheel)
+        _LAST_TURN_MEM = lock_res
+        return _finish(lock_res)
+
+    # 4. Dashed-middle-line centering + heading alignment:
+    #    - `0.62 * near_error` pulls the car firmly onto the dashed middle line on straights
+    #    - `0.65 * road_dir` aligns heading smoothly without turning early or zigzagging
     road_dir = lane.far_error - lane.near_error
     if abs(lane.far_error) >= 0.26:
-        score = 0.78 * lane.far_error + 0.22 * lane.near_error
+        score = 0.75 * lane.far_error + 0.25 * lane.near_error
     else:
-        score = 0.65 * road_dir + 0.45 * lane.near_error
+        score = 0.65 * road_dir + 0.62 * lane.near_error
 
     wheel_pct = float(np.clip(50.0 + score * 95.0, 0.0, 100.0))
 
@@ -105,7 +172,7 @@ def _recommend_turn(lane: LaneDetectionResult) -> tuple[str, int, tuple[int, int
 
     if res[1] != 0:
         _LAST_TURN_MEM = res
-    return res
+    return _finish(res)
 
 
 def _draw_turn_banner(out: np.ndarray, lane: LaneDetectionResult) -> None:
@@ -149,12 +216,93 @@ def _draw_turn_banner(out: np.ndarray, lane: LaneDetectionResult) -> None:
     )
 
 
+def _draw_road_minimap(
+    out: np.ndarray,
+    lane: LaneDetectionResult,
+    label: str,
+    wheel_pct: float,
+) -> None:
+    """
+    Draw a compact top-down 'Road Map' radar panel in the bottom-right corner
+    showing the detected road corridor, sidelines, middle dashes, car pose,
+    and active steering vector so tracking/corner errors are immediately visible.
+    """
+    h, w = out.shape[:2]
+    map_size = max(116, min(170, int(round(h * 0.44))))
+    mx0 = w - map_size - 10
+    my0 = h - map_size - 10
+    if mx0 < 10 or my0 < 40:
+        return
+
+    panel = np.full((map_size, map_size, 3), (18, 20, 24), dtype=np.uint8)
+    cx = map_size // 2
+    car_y = map_size - 22
+
+    # Reference grid (center vertical guide + near/far distance rings)
+    for gy in (int(map_size * 0.28), int(map_size * 0.56)):
+        cv2.line(panel, (6, gy), (map_size - 6, gy), (42, 46, 52), 1)
+    cv2.line(panel, (cx, 16), (cx, car_y), (55, 58, 66), 1, cv2.LINE_AA)
+
+    y_top = h * 0.62
+    y_bot = h * 0.96
+    y_span = max(1.0, y_bot - y_top)
+
+    def to_bev(pt: Tuple[int, int]) -> Tuple[int, int]:
+        px, py = pt
+        t = float(np.clip((py - y_top) / y_span, 0.0, 1.0))  # 0=far .. 1=near
+        # Undo perspective foreshortening so road width looks roughly constant top-down
+        persp_scale = 0.30 + 0.70 * t
+        x_norm = ((px - w * 0.5) / (w * 0.5)) / persp_scale
+        bx = int(np.clip(cx + x_norm * (map_size * 0.34), 4, map_size - 5))
+        by = int(np.clip(18 + t * (car_y - 22), 18, car_y - 4))
+        return (bx, by)
+
+    # Shaded road corridor + left/right/center polylines
+    if len(lane.left_points) >= 2 and len(lane.right_points) >= 2:
+        l_bev = [to_bev(p) for p in lane.left_points]
+        r_bev = [to_bev(p) for p in lane.right_points]
+        poly = np.array(l_bev + list(reversed(r_bev)), dtype=np.int32)
+        cv2.fillPoly(panel, [poly], (30, 85, 35))
+        cv2.polylines(panel, [np.array(l_bev, dtype=np.int32).reshape((-1, 1, 2))], False, (255, 225, 0), 2, cv2.LINE_AA)
+        cv2.polylines(panel, [np.array(r_bev, dtype=np.int32).reshape((-1, 1, 2))], False, (0, 145, 255), 2, cv2.LINE_AA)
+
+    if len(lane.center_points) >= 2:
+        c_bev = [to_bev(p) for p in lane.center_points]
+        cv2.polylines(panel, [np.array(c_bev, dtype=np.int32).reshape((-1, 1, 2))], False, (0, 255, 255), 2, cv2.LINE_AA)
+
+    for dp in lane.dash_points:
+        cv2.circle(panel, to_bev(dp), 2, (0, 255, 255), -1, cv2.LINE_AA)
+
+    # Steering vector arrow from the car nose
+    steer_norm = (wheel_pct - 50.0) / 50.0
+    ang = steer_norm * 0.85  # radians
+    vec_len = int(map_size * 0.28)
+    vx = int(cx + np.sin(ang) * vec_len)
+    vy = int(car_y - np.cos(ang) * vec_len)
+    vec_col = (0, 100, 255) if (label.startswith("LOCK") or label.startswith("HOLD")) else (0, 255, 120)
+    cv2.arrowedLine(panel, (cx, car_y - 4), (vx, vy), vec_col, 2, cv2.LINE_AA, tipLength=0.32)
+
+    # Car triangle at bottom-center
+    car_tri = np.array([[cx, car_y - 9], [cx - 7, car_y + 5], [cx + 7, car_y + 5]], dtype=np.int32)
+    cv2.fillPoly(panel, [car_tri], (240, 240, 240))
+
+    # Compact header inside minimap
+    state_tag = "LOCK" if label.startswith("LOCK") else ("HOLD" if label.startswith("HOLD") else "MAP")
+    hdr_col = (0, 120, 255) if state_tag in ("LOCK", "HOLD") else (0, 255, 255)
+    cv2.putText(panel, f"{state_tag} {lane.confidence*100:.0f}%", (5, 12), cv2.FONT_HERSHEY_SIMPLEX, 0.36, hdr_col, 1, cv2.LINE_AA)
+    cv2.rectangle(panel, (0, 0), (map_size - 1, map_size - 1), hdr_col, 1)
+
+    # Blend slightly over the main video frame
+    roi = out[my0 : my0 + map_size, mx0 : mx0 + map_size]
+    cv2.addWeighted(panel, 0.84, roi, 0.16, 0.0, roi)
+
+
 def _draw_road_detection(
     frame_bgr: np.ndarray,
     lane: LaneDetectionResult,
     mode_label: str = "MANUAL",
 ) -> np.ndarray:
-    """Draw the detected road corridor, 2 limiting lines, partial middle line, and turn banner."""
+    """Draw the detected road corridor, 2 limiting lines, partial middle line, turn banner, and top-down map."""
     out = frame_bgr.copy()
     h, w = out.shape[:2]
     thick = max(2, int(round(w / 240.0)))
@@ -201,18 +349,21 @@ def _draw_road_detection(
     cv2.putText(out, status, (14, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (0, 0, 0), 4, cv2.LINE_AA)
     cv2.putText(out, status, (14, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.68, status_color, 2, cv2.LINE_AA)
 
-    # 5. Top-center turn-direction recommendation banner
+    # 5. Top-center turn-direction recommendation banner + bottom-right top-down Road Map
+    label, _, _, wheel_pct = _recommend_turn(lane)
     _draw_turn_banner(out, lane)
+    _draw_road_minimap(out, lane, label, wheel_pct)
     return out
 
 
 def _viewer_auto_command(lane: LaneDetectionResult, prev_wheel: float = 50.0) -> ControlCommand:
     """Turn the viewer's own middle-line advice into a smooth (wheel, speed) command."""
     label, _, _, rec_wheel = _recommend_turn(lane)
-    if label.startswith("HOLD "):
-        return ControlCommand(wheel=rec_wheel, speed=40.0).clamped()
+    if label.startswith("HOLD ") or label.startswith("LOCK "):
+        # Insistent full-lock steering through sharp corners and brief occlusions
+        return ControlCommand(wheel=rec_wheel, speed=45.0).clamped()
 
-    # Smooth EMA steering (matching our best 1m58s run — eliminates zigzagging!)
+    # Smooth EMA steering (eliminates straightaway zigzagging)
     wheel = 0.30 * prev_wheel + 0.70 * rec_wheel
     steer_effort = abs(wheel - 50.0) / 50.0
     speed = 90.0 - 45.0 * min(1.0, steer_effort)
@@ -314,7 +465,7 @@ def main() -> None:
                 cms = sim.state.velocity_mm_s / 10.0
                 legend = (
                     f"{mode_label} | {algo_tag} | Spd:{speed:.0f}% ({cms:.1f}cm/s Laps:{tel.lap_count} Off:{tel.out_of_lane_count}) | "
-                    "[W/S]+-10% [A/D]Steer [M]Auto [G]Algo [V]Mask [R]Reset [Q]Quit"
+                    "[W/S]+-5% [A/D]Steer [M]Auto [G]Algo [V]Mask [R]Reset [Q]Quit"
                 )
             cv2.putText(bar, legend, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (220, 220, 220), 1, cv2.LINE_AA)
 
@@ -377,10 +528,10 @@ def main() -> None:
                             speed = 70.0
                         print(f"Switched mode -> {'AUTO (viewer driving)' if auto_drive else 'MANUAL (WASD)'}")
                     if key_just_pressed(ord("W")) or key_just_pressed(0x26):
-                        speed = min(100.0, speed + 10.0)
+                        speed = min(100.0, speed + 5.0)
                         print(f"Speed -> {speed:.0f}%")
                     if key_just_pressed(ord("S")) or key_just_pressed(0x28):
-                        speed = max(0.0, speed - 10.0)
+                        speed = max(0.0, speed - 5.0)
                         print(f"Speed -> {speed:.0f}%")
             else:
                 if key in (ord("q"), 27):
@@ -400,9 +551,9 @@ def main() -> None:
                         auto_drive = False
                         speed = 0.0
                 elif key in (ord("w"), ord("W")) and not is_video:
-                    speed = min(100.0, speed + 10.0)
+                    speed = min(100.0, speed + 5.0)
                 elif key in (ord("s"), ord("S")) and not is_video:
-                    speed = max(0.0, speed - 10.0)
+                    speed = max(0.0, speed - 5.0)
                 elif key == ord("g"):
                     algo = algo_cycle[(algo_cycle.index(algo) + 1) % len(algo_cycle)]
                     detector.reset()

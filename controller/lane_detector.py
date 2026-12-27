@@ -56,16 +56,22 @@ class LaneDetector:
 
         self._smooth_coeffs: Optional[np.ndarray] = None
         self._smooth_width_scale: float = 1.0
+        self._road_vx: float = 0.0                # Normalized horizontal drift per frame
         self._last_near_err = 0.0
         self._last_far_err = 0.0
         self._missed_frames = 0
+        self._reacquire_coeffs: Optional[np.ndarray] = None
+        self._reacquire_streak: int = 0
 
     def reset(self) -> None:
         self._smooth_coeffs = None
         self._smooth_width_scale = 1.0
+        self._road_vx = 0.0
         self._last_near_err = 0.0
         self._last_far_err = 0.0
         self._missed_frames = 0
+        self._reacquire_coeffs = None
+        self._reacquire_streak = 0
 
     @staticmethod
     def _extract_line_mask(roi_bgr: np.ndarray) -> np.ndarray:
@@ -175,9 +181,10 @@ class LaneDetector:
         left_hits = 0
         right_hits = 0
 
-        # Soft prior from previous frame (used only as a tie-breaker, never overrides strong 3-line evidence!)
-        has_prev = self._smooth_coeffs is not None and self._missed_frames < 10
-        prev_x = float(np.clip(self._eval_norm_poly(self._smooth_coeffs, 1.0) * w, w * 0.10, w * 0.90)) if has_prev else (w * 0.5)
+        # Remembered road context: kept alive up to 15 missed frames (~0.60s) through turns
+        # so the detector never forgets its current road and jumps onto an unrelated lane!
+        has_prev = self._smooth_coeffs is not None and self._missed_frames < 15
+        drift_steps = min(self._missed_frames + 1, 4)
         running_x: Optional[float] = None
         running_dx: float = 0.0
 
@@ -193,13 +200,18 @@ class LaneDetector:
             dash_peaks = self._find_segments(dash_mask[y0:y1, :].max(axis=0), min_width=2, max_width=int(w * 0.10))
             solid_peaks = self._find_segments(solid_mask[y0:y1, :].max(axis=0), min_width=2, max_width=int(w * 0.12))
 
+            # Predicted x of the REMEMBERED road at this scanline
+            if has_prev:
+                pred_x_norm = self._eval_norm_poly(self._smooth_coeffs, t_norm) + self._road_vx * drift_steps
+                pred_x = float(np.clip(pred_x_norm * w, w * 0.06, w * 0.94))
+            else:
+                pred_x = w * 0.5
+
             # Reference x for continuity tie-breaking
             if running_x is not None:
                 ref_x = float(np.clip(running_x + running_dx, w * 0.04, w * 0.96))
-            elif has_prev:
-                ref_x = float(np.clip(self._eval_norm_poly(self._smooth_coeffs, t_norm) * w, w * 0.08, w * 0.92))
             else:
-                ref_x = w * 0.5
+                ref_x = pred_x
 
             # Build ALL scored candidates on this scanline:
             # (score, center_x, weight, is_dash, has_l, has_r, span_or_none)
@@ -215,10 +227,10 @@ class LaneDetector:
                 r_s = min(r_solids) if r_solids else None
 
                 if l_s is not None and r_s is not None and (0.45 * expected_w <= (r_s - l_s) <= 1.75 * expected_w):
-                    # GOLD STANDARD: [Solid | Dash | Solid]
-                    c_x = 0.72 * d_p + 0.28 * (0.5 * (l_s + r_s))
+                    # GOLD STANDARD: [Solid | Dash | Solid] — strongly prioritize the dashed middle line
+                    c_x = 0.82 * d_p + 0.18 * (0.5 * (l_s + r_s))
                     prox = max(0.0, 1.0 - abs(c_x - ref_x) / (w * 0.5))
-                    candidates.append((5.5 + 0.8 * prox, c_x, 4.5, True, True, True, r_s - l_s))
+                    candidates.append((5.5 + 0.8 * prox, c_x, 4.8, True, True, True, r_s - l_s))
                 elif l_s is not None or r_s is not None:
                     # CORNER LOCK: [Solid | Dash] or [Dash | Solid] (inner edge exited frame in turn)
                     span = 2.0 * (d_p - l_s) if l_s is not None else 2.0 * (r_s - d_p)
@@ -239,10 +251,13 @@ class LaneDetector:
             if not candidates:
                 continue
 
-            # Pick the highest-evidence candidate:
-            # - Once locked (`running_x` set): strict scanline-to-scanline continuity (never jump across mat!)
-            # - Before first lock (`running_x` None): only anchor to the car's OWN road near the bottom
-            #   (`t_norm >= 0.35`, within ±32% of screen center) — never lock onto a distant adjacent lane!
+            # Pick the highest-evidence candidate with STRICT road-context continuity:
+            # - Once locked on this frame (`running_x` set): scanline-to-scanline continuity (<= 16% w)
+            # - For the first anchor scanline (`running_x` None):
+            #     * If we have an active remembered road (`has_prev`): candidate MUST stay within a
+            #       tight spatial gate around `pred_x` (18% w when locked, widening gently by +2% per
+            #       missed frame up to 34% w) so it CANNOT teleport to an adjacent unrelated road!
+            #     * If unlocked (initial lock or after >15 missed frames): only anchor near bottom center.
             if running_x is not None:
                 candidates = [c for c in candidates if abs(c[1] - ref_x) <= w * 0.16]
                 if not candidates:
@@ -250,7 +265,11 @@ class LaneDetector:
             else:
                 if t_norm < 0.35:
                     continue
-                candidates = [c for c in candidates if abs(c[1] - w * 0.5) <= w * 0.34]
+                if has_prev:
+                    ctx_gate = w * min(0.34, 0.18 + 0.02 * self._missed_frames)
+                    candidates = [c for c in candidates if abs(c[1] - pred_x) <= ctx_gate]
+                else:
+                    candidates = [c for c in candidates if abs(c[1] - w * 0.5) <= w * 0.32]
                 if not candidates:
                     continue
 
@@ -280,30 +299,85 @@ class LaneDetector:
         )
         confidence = (len(center_obs) / float(self.num_scanlines)) if has_valid_road else 0.0
 
-        # 3. Fit regularized quadratic + temporal EMA ONLY on confirmed road frames
+        # 3. Fit regularized quadratic + STRICT Road-Context Continuity Gate
+        accepted_road = False
         if has_valid_road and len(center_obs) >= 3:
-            was_lost = self._missed_frames >= 3
-            self._missed_frames = 0
             new_coeffs = self._fit_regularized_poly(center_obs)
-            # Instant snap on re-acquisition (never drag from stale pre-turn history!)
-            if self._smooth_coeffs is None or was_lost:
-                self._smooth_coeffs = new_coeffs
-            else:
-                alpha = self.ema_alpha * min(1.0, 0.55 + confidence)
-                self._smooth_coeffs = (1.0 - alpha) * self._smooth_coeffs + alpha * new_coeffs
 
-            if width_ratios:
+            if self._smooth_coeffs is None:
+                # Unlocked: accept immediately on very first frame, or require 3 consistent frames
+                # after a full loss so stray 1-frame glints never hijack the lock.
+                if self._missed_frames == 0:
+                    self._smooth_coeffs = new_coeffs
+                    self._road_vx = 0.0
+                    self._reacquire_coeffs = None
+                    self._reacquire_streak = 0
+                    accepted_road = True
+                else:
+                    if (
+                        self._reacquire_coeffs is not None
+                        and abs(self._eval_norm_poly(new_coeffs, 0.72) - self._eval_norm_poly(self._reacquire_coeffs, 0.72)) <= 0.14
+                    ):
+                        self._reacquire_streak += 1
+                    else:
+                        self._reacquire_streak = 1
+                    self._reacquire_coeffs = new_coeffs
+                    if self._reacquire_streak >= 3:
+                        self._smooth_coeffs = new_coeffs
+                        self._road_vx = 0.0
+                        self._missed_frames = 0
+                        self._reacquire_coeffs = None
+                        self._reacquire_streak = 0
+                        accepted_road = True
+            else:
+                # Actively locked onto a road: verify continuity with the remembered road!
+                pred_near = self._eval_norm_poly(self._smooth_coeffs, 0.72) + self._road_vx * drift_steps
+                pred_mid = self._eval_norm_poly(self._smooth_coeffs, 0.40) + self._road_vx * drift_steps
+                new_near = self._eval_norm_poly(new_coeffs, 0.72)
+                new_mid = self._eval_norm_poly(new_coeffs, 0.40)
+
+                max_near_jump = min(0.32, 0.18 + 0.015 * self._missed_frames)
+                max_mid_jump = min(0.40, 0.24 + 0.02 * self._missed_frames)
+
+                if abs(new_near - pred_near) <= max_near_jump and abs(new_mid - pred_mid) <= max_mid_jump:
+                    # Continuous with our remembered road -> update position & drift velocity
+                    prev_near = self._eval_norm_poly(self._smooth_coeffs, 0.72)
+                    obs_vx = float(np.clip((new_near - prev_near) / max(1, self._missed_frames + 1), -0.06, 0.06))
+                    self._road_vx = 0.65 * self._road_vx + 0.35 * obs_vx
+
+                    if self._missed_frames >= 3:
+                        self._smooth_coeffs = new_coeffs
+                    else:
+                        alpha = self.ema_alpha * min(1.0, 0.55 + confidence)
+                        self._smooth_coeffs = (1.0 - alpha) * self._smooth_coeffs + alpha * new_coeffs
+                    self._missed_frames = 0
+                    self._reacquire_coeffs = None
+                    self._reacquire_streak = 0
+                    accepted_road = True
+                else:
+                    # REJECT sudden jump to an unrelated lane with no context!
+                    # Only switch if the car genuinely lost the old road and sees the new one consistently.
+                    self._missed_frames += 1
+                    self._road_vx *= 0.80
+                    if self._missed_frames >= 15:
+                        self._smooth_coeffs = None
+                        self._smooth_width_scale = 1.0
+                        self._road_vx = 0.0
+
+            if accepted_road and width_ratios:
                 med_wr = float(np.median(width_ratios))
                 self._smooth_width_scale = 0.85 * self._smooth_width_scale + 0.15 * med_wr
         else:
             self._missed_frames += 1
-            if self._missed_frames >= 3:
-                # Drop stale polynomial & width so re-acquiring the road is instant
+            self._road_vx *= 0.80
+            if self._missed_frames >= 15:
+                # Truly off-track for >0.60s -> release old road lock cleanly
                 self._smooth_coeffs = None
                 self._smooth_width_scale = 1.0
+                self._road_vx = 0.0
 
-        # Immediately report NO ROAD when road lock is lost so HOLD-turn takes over cleanly
-        if not has_valid_road or self._smooth_coeffs is None:
+        # Immediately report NO ROAD when road lock is lost or a context-less jump was rejected
+        if not accepted_road or self._smooth_coeffs is None:
             return LaneDetectionResult(
                 center_points=[],
                 left_points=[],
@@ -335,7 +409,10 @@ class LaneDetector:
             left_points.append((int(round(float(np.clip(cx_px - half_w_px, 0, w - 1)))), y_px))
             right_points.append((int(round(float(np.clip(cx_px + half_w_px, 0, w - 1)))), y_px))
 
-        near_x_norm = self._eval_norm_poly(coeffs, 0.72)
+        # Measure near (t=0.76 -> ~7 cm ahead, right on the dashed middle line)
+        # and corner lookahead (t=0.24 -> ~21 cm ahead: late enough to not cut early,
+        # early enough to beat the ~240 ms Wi-Fi lag into 90°/180° turns).
+        near_x_norm = self._eval_norm_poly(coeffs, 0.74)
         far_x_norm = self._eval_norm_poly(coeffs, 0.15)
         near_err = float(np.clip((near_x_norm - 0.5) * 2.0, -1.0, 1.0))
         far_err = float(np.clip((far_x_norm - 0.5) * 2.0, -1.0, 1.0))
